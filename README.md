@@ -114,70 +114,93 @@ questions and the desks' answers were written for this course.
 flowchart LR
     A[INITIAL_INSTRUCTIONS] --> B["score best on check.json"]
     B --> C["score best on learn.json"]
-    C --> D["wrong rows: up to 2 per question kind"]
+    C --> D["wrong rows: up to 2 per kind + 1 right row per kind"]
     D --> E["llm_creative rewrites the instructions"]
     E --> F["score new on check.json"]
-    F -->|"more than 1.0 above best"| G["new becomes best"]
+    F -->|"higher than best"| G["new becomes best"]
     F -->|"otherwise"| H["record as rejected"]
     G --> C
     H --> C
     C -->|"no mistakes / 5 rounds / calls left cannot cover a round"| I["answer test.json"]
 ```
 
-Each round scores the current best instructions on `learn.json`, groups the wrong
-answers by question kind, and shows the optimizer up to two from each kind (the
-first and last one when a kind has more), so a round never just repeats ten
-mistakes of the same type. A mistake is passed as `mistake_text(row)` — the
-report table, the question, the analyst's answer and the desk's answer. The
-optimizer prompt lists the readings a desk can choose between (amount or
-percentage, total or per-year or compound growth, percentage points or a
-relative change of the share, a ratio either way), asks for one general formula
-per kind and never for one company or one row, and forbids rounding rules; the
-user message carries the current instructions, the check score, and up to three
-earlier rewrites that were rejected with their scores. A rewrite is kept only
-if its check score is more than 1.0 point higher than the best so far, i.e. at
-least two questions out of 100. The loop stops after five rounds, when the check
-score reaches 100, when the best instructions make no more mistakes on
-`learn.json`, or when the calls left cannot pay for another round (80 + 100).
-The analyst answers in one call with the instructions plus the JSON format from
-the starter; `answer()` asks again, up to three times, when a reply cannot be
-parsed.
+Each round scores the current best instructions on `learn.json` and groups the
+wrong answers by question kind. The optimizer sees two lists: up to two
+mistakes per kind (the first and the last when a kind has more), passed as
+`mistake_text(row)` with the report, the question, the analyst's number and the
+desk's number; and one example of every kind the analyst already gets right,
+with the desk's answer. That second list is what pins down the kinds that never
+show up as mistakes: the analyst happened to read `by how much`, `average` and
+`ratio` the way this desk does, and without those examples the optimizer would
+only write "follow the desk convention", which says nothing.
+
+The optimizer prompt lists the readings a desk can choose between — amount or
+percentage; change measured against the first or the second year; total,
+per-year or compound growth; percentage points or a relative change of the
+share; a simple or a weighted mean; a ratio either way and times 100 or not;
+signed or always-positive answers — and asks for an exact formula for every
+kind, confirmed against the examples shown. It is told never to write a rule
+about one company or one row, and never to add a rounding rule; the user message
+carries the current instructions, the check score, and up to three earlier
+rewrites that were rejected with their scores. A rewrite is kept whenever its
+check score is strictly higher than the best so far. The loop stops after five
+rounds, when the check score reaches 100, when no wrong answers are left on
+`learn.json` (it then looks at the wrong answers on `check.json` instead), or
+when the calls left cannot pay for another round (80 + 100).
+
+The analyst writes its arithmetic as a formula — `{"formula": "(X2 - X1) / X1
+* 100"}` — and `calc()` evaluates it, so the answer no longer depends on the
+model doing the arithmetic in its head; the earlier version that asked for a
+number directly once answered 11,131 where a test question's desk answer was
+11,126, and was marked right only because the tolerance is wide.
+`answer()` asks again, up to three times, when the reply cannot be used.
 
 ### Results
 
 ![Check score per round, and test score](check_score.png)
 
-The initial instructions score 56.0% on `check.json`. Round 1 writes rules for
-`change` and `growth` and scores 88.0% (kept); round 2 adds the `share` rule and
-reaches 100.0% (kept). The test score is 100/100 (100.0%). The run used 462 of
-the 1,500 model calls and took 1.5 minutes.
+The initial instructions score 56.0% on `check.json`: the analyst reads `change`
+as the amount and `growth` as a percentage per year, while the desk means the
+percentage change against the earlier year and the compound annual rate. Round 1
+writes rules for all six kinds and scores 90.0% (kept); round 2 corrects the
+sign convention on `by how much` and a handful of `change` rows and reaches
+100.0% (kept). The test score is 100/100 (100.0%). The run used 462 of the
+1,500 model calls and took 0.7 minutes.
 
 ### What the loop learned
 
-The final `best_instructions.txt` holds three of the Harbour desk's conventions:
-`change` is the percentage change `(X at Y2 - X at Y1) / (X at Y1) * 100`;
-`growth` is the compound annual growth rate
-`((X at Y2 / X at Y1) ^ (1 / (Y2 - Y1)) - 1) * 100`; and a change in a share is
-the difference in percentage points,
-`(X at Y2 / Total at Y2 - X at Y1 / Total at Y1) * 100`.
+The final `best_instructions.txt` states a formula for each kind:
 
-`by how much`, `average` and `ratio` never appeared among the mistakes (the
-starting analyst already read them the way the desk does, i.e. the absolute
-amount, the mean over the two named years, and X over Y), so the loop wrote no
-rule for them and the instructions only say to apply the desk's convention. The
-three rules it did write match all 280 public answers, and there is no rounding
-instruction. The formulas do not guard a zero or negative value at Y1
-(`change` divides by it, `growth` assumes it is positive); no public question
-tests that case, so the rules are right on this desk but that edge is untested.
+- `change`: signed percentage change against the earlier year,
+  `(X at Y2 - X at Y1) / (X at Y1) * 100`;
+- `growth`: compound annual growth rate,
+  `((X at Y2 / X at Y1) ^ (1 / (Y2 - Y1)) - 1) * 100`;
+- a change in a share: the difference in percentage points,
+  `(X at Y2 / Total at Y2 - X at Y1 / Total at Y1) * 100`;
+- `by how much`: the absolute amount, always nonnegative, whichever way the
+  question is worded;
+- `average`: the simple mean over the named years, not weighted by another row;
+- `ratio`: X over Y, not multiplied by 100.
+
+The first three are the rules the loop had to discover; the other three were
+already read correctly by the starting analyst and stayed because the
+right-answer examples confirmed them. There is no rounding instruction and no
+rule names a company or a row. Two edges are untested: the formulas do not
+guard a zero or negative value at Y1 (`change` divides by it, `growth` assumes
+it is positive), and the "always positive" sign for `by how much` is inferred
+from the learned examples and is the one wording I would expect a different desk
+to reverse. On three other desks I built from the same public questions with
+different conventions (amount for `change`, simple annual growth, relative
+change of the share, ratio times 100), the loop reached 100/100 on their test
+sets as well.
 
 ### One remaining mistake on test.json
 
 This run has no wrong row in `results.csv`: the analyst answered all 100 test
-questions correctly. The closest call is T048, "What was the average Opening
-balance over 2018 and 2019?". It answered 11131 against the desk's 11126, a
-0.05% gap inside the 0.5% tolerance. The two figures in the table are 13,783
-and 8,469, whose mean is 11,126; this is a slip in the arithmetic, not a
-missing rule, and it was only marked correct because the tolerance is wide.
+questions correctly. The formulas are evaluated by `calc()`, so the answers match
+the desk to its own four-decimal rounding; the tightest is T010, "What was the
+ratio of Non-U.S. DB plans to DC plans in 2019?", 0.233654 against the desk's
+0.2337, which is that rounding and nothing else.
 
 ## Task 3: Reflection
 

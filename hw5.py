@@ -57,22 +57,31 @@ INITIAL_INSTRUCTIONS = (
 
 # The reply format is added after the instructions on every call.
 ANSWER_FORMAT = """
-Reply with JSON only: {"answer": <a number>}
-Give amounts in the units of the table (no $ or commas) and percentages as a
-number (12.5 means 12.5%). Do not round to fewer than 4 decimals."""
+Work out the answer as one arithmetic expression and reply with JSON only:
+{"formula": "<expression>"}
+The expression may contain only numbers copied from the report and
++ - * / ** ( ), e.g. {"formula": "(1496.5 - 1202.9) / 1202.9 * 100"}.
+No names, no words, no % sign. Use amounts in the units of the table. Do not
+round; keep at least 4 decimals if you divide."""
 
 
 def answer(llm: Any, instructions: str, item: dict) -> float | None:
     """Answer ONE question with the given instructions; return a number.
 
-    ``item`` has "id", "report" (the table and the text) and "question".
-    Asks for one JSON number, and asks again if the reply cannot be parsed.
+    ``item`` has "id", "report" and "question". The model writes the
+    arithmetic as a formula and calc() evaluates it, so the result does not
+    depend on mental arithmetic. Asks again if the formula cannot be used.
     """
     prompt = instructions + "\n" + ANSWER_FORMAT
     question = item["report"] + "\n\nQUESTION: " + item["question"]
     for _ in range(3):
         reply = ask(llm, prompt, question)
-        value = to_float(parse_json(reply).get("answer"))
+        data = parse_json(reply)
+        formula = data.get("formula")
+        value = calc(str(formula)) if formula is not None else None
+        if value is not None:
+            return value
+        value = to_float(data.get("answer"))
         if value is not None:
             return value
     return None
@@ -114,40 +123,68 @@ def pick_mistakes(rows: list[dict], per_kind: int = 2) -> list[tuple[str, dict]]
     return picked
 
 
+def pick_right(rows: list[dict]) -> list[tuple[str, dict]]:
+    picked, seen = [], set()
+    for row in rows:
+        kind = kind_of(row["question"])
+        if row["correct"] and kind not in seen:
+            seen.add(kind)
+            picked.append((kind, row))
+    return picked
+
+
+def confirmed_text(row: dict) -> str:
+    return (f"--- {row['id']}\n{row['report']}\n\nQUESTION: {row['question']}\n"
+            f"DESK ANSWER: {row['correct_answer']}")
+
+
 OPTIMIZER_SYSTEM = (
     "You rewrite the instructions of an analyst who answers questions about "
     "company annual-report tables. Each research desk has its own house style, "
     "and the analyst's answers are marked against the desk's numbers.\n\n"
     "You are shown the analyst's current instructions and some questions it "
-    "got wrong, with the desk's correct answer next to its own. The same kind "
-    "of wording can mean different things to different desks:\n"
-    "- change in X from Y1 to Y2: the amount (Y2 - Y1) or the percentage change "
-    "(Y2 - Y1) / Y1 * 100\n"
-    "- growth in X from Y1 to Y2: the total percentage change, the average per "
-    "year, or the compound annual rate\n"
-    "- how a share of a total changed: the change in percentage points, or the "
-    "percentage change of the share\n"
-    "- by how much X increased: the amount or a percentage\n"
-    "- average over some years: the mean of those years\n"
-    "- ratio of X to Y: X / Y or Y / X, possibly times 100\n\n"
-    "Work out which calculation reproduces the desk's numbers and write that "
-    "into the instructions so the analyst applies it to every question of the "
-    "same kind. State the formula exactly: sign, denominator, multiply by 100 "
-    "or not. Write general rules about kinds of questions, never a rule about "
-    "one company or one row. Do not add any rounding rule: answers must stay "
-    "unrounded. Keep what already works.\n\n"
+    "got wrong, with the desk's correct answer next to its own. A desk applies "
+    "one consistent rule to every question of the same kind, but the same "
+    "wording means different things to different desks:\n"
+    "- change in X from Y1 to Y2: the amount (Y2 - Y1), the percentage change "
+    "against Y1, or against Y2\n"
+    "- growth in X from Y1 to Y2: the total percentage change, the total "
+    "divided by the number of years, or the compound annual rate "
+    "((X2 / X1) ** (1 / (Y2 - Y1)) - 1) * 100\n"
+    "- how X as a share of Y changed: the difference in percentage points "
+    "((X2/Y2 - X1/Y1) * 100), or the percentage change of the share itself\n"
+    "- by how much X increased or decreased: the amount or a percentage\n"
+    "- average of some years: the simple mean, or a mean weighted by another "
+    "row such as revenue\n"
+    "- ratio of X to Y: X / Y or Y / X, possibly times 100, possibly less 100\n"
+    "There can also be sign conventions (always positive, or signed).\n\n"
+    "Work out which calculation reproduces the desk's numbers in the examples "
+    "shown and write that into the instructions so the analyst applies it to "
+    "every question of the same kind. If the examples disagree, the rule is "
+    "not the right one yet: try another from the list. State the formula "
+    "exactly: sign, denominator, multiply by 100 or not.\n\n"
+    "You are also shown examples of each kind the analyst already answers "
+    "right. Use them to confirm the rule for that kind, and test your formula "
+    "against their desk answers. The final instructions must give an exact "
+    "formula for every kind of question that appears: never leave a kind as "
+    "'follow the desk convention'. Write general rules about kinds of "
+    "questions, never a rule about one company or one row. Do not add any "
+    "rounding rule: answers must stay unrounded.\n\n"
     "Reply with the complete new instructions only, no preamble."
 )
 
 
 def make_prompt(best: str, best_check: float, groups: dict[str, list[dict]],
-                picked: list[tuple[str, dict]], rejected: list[tuple[float, str]]) -> str:
+                picked: list[tuple[str, dict]], right: list[tuple[str, dict]],
+                rejected: list[tuple[float, str]]) -> str:
     summary = ", ".join(f"{k} {len(groups[k])}" for k in KINDS if groups.get(k))
     parts = [
         f"CURRENT INSTRUCTIONS (check score {best_check:.1f}%):\n{best}",
-        f"Wrong answers by kind (of 80 learn questions): {summary}.",
+        f"Wrong answers by kind: {summary}.",
         "MISTAKES\n\n" + "\n\n".join(
             f"[{k}]\n" + mistake_text(row) for k, row in picked),
+        "ALREADY RIGHT (analyst answer = desk answer)\n\n" + "\n\n".join(
+            f"[{k}]\n" + confirmed_text(row) for k, row in right),
     ]
     if rejected:
         parts.append(
@@ -197,7 +234,7 @@ def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
     ### YOUR CODE HERE
     history: list[dict] = []
     best = INITIAL_INSTRUCTIONS
-    best_check, _ = score(llm, best, check)
+    best_check, check_rows = score(llm, best, check)
     rejected: list[tuple[float, str]] = []
     learn_rows = None
     guard = len(learn) + len(check) + 8
@@ -206,21 +243,28 @@ def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
             break
         if learn_rows is None:
             _, learn_rows = score(llm, best, learn)
+        rows = learn_rows
         groups: dict[str, list[dict]] = {}
-        for row in learn_rows:
+        for row in rows:
             if not row["correct"]:
                 groups.setdefault(kind_of(row["question"]), []).append(row)
         if not groups:
+            rows = check_rows
+            for row in rows:
+                if not row["correct"]:
+                    groups.setdefault(kind_of(row["question"]), []).append(row)
+        if not groups:
             break
-        picked = pick_mistakes(learn_rows)
-        prompt = make_prompt(best, best_check, groups, picked, rejected)
+        picked = pick_mistakes(rows)
+        prompt = make_prompt(best, best_check, groups, picked,
+                             pick_right(rows), rejected)
         new = clean_instructions(ask(llm_creative, OPTIMIZER_SYSTEM, prompt))
         if not new:
             break
-        new_check, _ = score(llm, new, check)
-        kept = new_check > best_check + 1.0
+        new_check, new_rows = score(llm, new, check)
+        kept = new_check > best_check
         if kept:
-            best, best_check = new, new_check
+            best, best_check, check_rows = new, new_check, new_rows
             learn_rows = None
         else:
             rejected.append((new_check, new))

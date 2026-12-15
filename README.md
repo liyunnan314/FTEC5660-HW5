@@ -207,7 +207,7 @@ ratio of Non-U.S. DB plans to DC plans in 2019?", 0.233654 against the desk's
 I used to think of collaborating with AI as handing over a task and checking
 the answer. Building the loop for this homework changed that picture. The
 optimizer and the analyst did the proposing and the answering, but neither of
-them decided what counted as an improvement: I set the check set, the margin
+them decided what counted as an improvement: I set the check set, the rule
 for keeping a rewrite, and the point at which the loop had to stop. My own
 work was mostly reading wrong answers rather than writing prompts. That seems
 like the right division of labour — the model tries many versions quickly, and
@@ -215,22 +215,23 @@ the person says what would make one version better.
 
 So the first guideline I would give is that the person has to own the
 definition of "better". An AI will optimise the nearest measurable thing; on
-this assignment, without a held-out check set and a margin of two questions,
-the loop would have been happy to fit the 80 learn questions and call that
-learning. Choosing the measure and the threshold before looking at the results
-is a human decision, and it is also what keeps the partnership honest.
+this assignment, without a held-out check set and a rule that a rewrite is kept
+only when it scores higher on questions it has not learned from, the loop would
+have been happy to fit the 80 learn questions and call that learning. Choosing
+the measure and the threshold before looking at the results is a human
+decision, and it is also what keeps the partnership honest.
 
 The second is to keep a hand in the work. It is tempting to let the agent do
 the reading and only approve its output. Here I re-derived a few of the desk's
 numbers by hand to see whether the learned formula was right. That is how I
-noticed that 88% after round one meant the share rule was still missing while
-change and growth were already fixed. A final score alone would have told me
+noticed that 91% after round one meant the `by how much` sign was still wrong,
+not that a rule was missing altogether. A final score alone would have told me
 much less.
 
 The third is to make the collaboration bounded and visible. Our loop shows the
 optimizer the mistakes it needs, records the attempts that were rejected with
-their scores, and only keeps a rewrite that clears a margin; it cannot read
-the test set. That pattern seems to generalise: give the model a defined role
+their scores, and only keeps a rewrite that scores higher; it cannot read the
+test set. That pattern seems to generalise: give the model a defined role
 and the evidence it needs, write down what changed, and leave the judgement to
 a person who can look at the record and disagree.
 

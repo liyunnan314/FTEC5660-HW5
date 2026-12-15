@@ -162,7 +162,7 @@ number directly once answered 11,131 where a test question's desk answer was
 The initial instructions score 56.0% on `check.json`: the analyst reads `change`
 as the amount and `growth` as a percentage per year, while the desk means the
 percentage change against the earlier year and the compound annual rate. Round 1
-writes rules for all six kinds and scores 90.0% (kept); round 2 corrects the
+writes rules for all six kinds and scores 91.0% (kept); round 2 corrects the
 sign convention on `by how much` and a handful of `change` rows and reaches
 100.0% (kept). The test score is 100/100 (100.0%). The run used 462 of the
 1,500 model calls and took 0.7 minutes.

@@ -57,12 +57,9 @@ INITIAL_INSTRUCTIONS = (
 
 # The reply format is added after the instructions on every call.
 ANSWER_FORMAT = """
-Work out the answer as one arithmetic expression and reply with JSON only:
-{"formula": "<expression>"}
-The expression may contain only numbers copied from the report and
-+ - * / ** ( ), e.g. {"formula": "(1496.5 - 1202.9) / 1202.9 * 100"}.
-No names, no words, no % sign. Use amounts in the units of the table. Do not
-round; keep at least 4 decimals if you divide."""
+Reply with JSON only: {"answer": <a number>}
+Give amounts in the units of the table (no $ or commas) and percentages as a
+number (12.5 means 12.5%). Do not round to fewer than 4 decimals."""
 
 
 def answer(llm: Any, instructions: str, item: dict) -> float | None:
@@ -72,7 +69,14 @@ def answer(llm: Any, instructions: str, item: dict) -> float | None:
     arithmetic as a formula and calc() evaluates it, so the result does not
     depend on mental arithmetic. Asks again if the formula cannot be used.
     """
-    prompt = instructions + "\n" + ANSWER_FORMAT
+    formula_format = """
+Work out the answer as one arithmetic expression and reply with JSON only:
+{"formula": "<expression>"}
+The expression may contain only numbers copied from the report and
++ - * / ** ( ), e.g. {"formula": "(1496.5 - 1202.9) / 1202.9 * 100"}.
+No names, no words, no % sign. Use amounts in the units of the table. Do not
+round; keep at least 4 decimals if you divide."""
+    prompt = instructions + "\n" + formula_format
     question = item["report"] + "\n\nQUESTION: " + item["question"]
     for _ in range(3):
         reply = ask(llm, prompt, question)

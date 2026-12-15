@@ -50,7 +50,9 @@ WORKERS = 16        # questions answered at the same time
 # grade on another desk, so do not write this desk's house style here.
 INITIAL_INSTRUCTIONS = (
     "You are an analyst at an equity research desk. You answer questions "
-    "about a company's annual report. Use the table and the text."
+    "about a company's annual report. Use the table and the text. "
+    "Read the question carefully: the desk has its own convention for each "
+    "kind of question (change, growth, share, by how much, average, ratio)."
 )
 
 # The reply format is added after the instructions on every call.
@@ -64,12 +66,108 @@ def answer(llm: Any, instructions: str, item: dict) -> float | None:
     """Answer ONE question with the given instructions; return a number.
 
     ``item`` has "id", "report" (the table and the text) and "question".
-    This simple version makes one call. You may change it, e.g. ask for a
-    formula and compute it with calc(formula), the provided calculator.
+    Asks for one JSON number, and asks again if the reply cannot be parsed.
     """
-    reply = ask(llm, instructions + "\n" + ANSWER_FORMAT,
-                item["report"] + "\n\nQUESTION: " + item["question"])
-    return to_float(parse_json(reply).get("answer"))
+    prompt = instructions + "\n" + ANSWER_FORMAT
+    question = item["report"] + "\n\nQUESTION: " + item["question"]
+    for _ in range(3):
+        reply = ask(llm, prompt, question)
+        value = to_float(parse_json(reply).get("answer"))
+        if value is not None:
+            return value
+    return None
+
+
+KINDS = ("by how much", "share", "ratio", "average", "growth", "change")
+
+
+def kind_of(question: str) -> str:
+    q = question.lower()
+    if q.startswith("by how much"):
+        return "by how much"
+    if "as a share of" in q:
+        return "share"
+    if q.startswith("what was the ratio"):
+        return "ratio"
+    if q.startswith("what was the average"):
+        return "average"
+    if "growth in" in q:
+        return "growth"
+    return "change"
+
+
+def pick_mistakes(rows: list[dict], per_kind: int = 2) -> list[tuple[str, dict]]:
+    groups: dict[str, list[dict]] = {}
+    for row in rows:
+        if not row["correct"]:
+            groups.setdefault(kind_of(row["question"]), []).append(row)
+    picked = []
+    for kind in KINDS:
+        wrong = groups.get(kind, [])
+        if len(wrong) <= per_kind:
+            picked += [(kind, row) for row in wrong]
+        elif per_kind == 1:
+            picked.append((kind, wrong[0]))
+        else:
+            step = (len(wrong) - 1) / (per_kind - 1)
+            picked += [(kind, wrong[round(i * step)]) for i in range(per_kind)]
+    return picked
+
+
+OPTIMIZER_SYSTEM = (
+    "You rewrite the instructions of an analyst who answers questions about "
+    "company annual-report tables. Each research desk has its own house style, "
+    "and the analyst's answers are marked against the desk's numbers.\n\n"
+    "You are shown the analyst's current instructions and some questions it "
+    "got wrong, with the desk's correct answer next to its own. The same kind "
+    "of wording can mean different things to different desks:\n"
+    "- change in X from Y1 to Y2: the amount (Y2 - Y1) or the percentage change "
+    "(Y2 - Y1) / Y1 * 100\n"
+    "- growth in X from Y1 to Y2: the total percentage change, the average per "
+    "year, or the compound annual rate\n"
+    "- how a share of a total changed: the change in percentage points, or the "
+    "percentage change of the share\n"
+    "- by how much X increased: the amount or a percentage\n"
+    "- average over some years: the mean of those years\n"
+    "- ratio of X to Y: X / Y or Y / X, possibly times 100\n\n"
+    "Work out which calculation reproduces the desk's numbers and write that "
+    "into the instructions so the analyst applies it to every question of the "
+    "same kind. State the formula exactly: sign, denominator, multiply by 100 "
+    "or not. Write general rules about kinds of questions, never a rule about "
+    "one company or one row. Do not add any rounding rule: answers must stay "
+    "unrounded. Keep what already works.\n\n"
+    "Reply with the complete new instructions only, no preamble."
+)
+
+
+def make_prompt(best: str, best_check: float, groups: dict[str, list[dict]],
+                picked: list[tuple[str, dict]], rejected: list[tuple[float, str]]) -> str:
+    summary = ", ".join(f"{k} {len(groups[k])}" for k in KINDS if groups.get(k))
+    parts = [
+        f"CURRENT INSTRUCTIONS (check score {best_check:.1f}%):\n{best}",
+        f"Wrong answers by kind (of 80 learn questions): {summary}.",
+        "MISTAKES\n\n" + "\n\n".join(
+            f"[{k}]\n" + mistake_text(row) for k, row in picked),
+    ]
+    if rejected:
+        parts.append(
+            "Earlier rewrites tested on the check set and rejected (not better "
+            "than the current instructions; do not repeat them):\n"
+            + "\n\n".join(f"score {s:.1f}%:\n{t[:500]}" for s, t in rejected[-3:]))
+    parts.append("Write the new instructions.")
+    return "\n\n".join(parts)
+
+
+def clean_instructions(text: str) -> str:
+    text = text.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    return text
 
 
 def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
@@ -98,7 +196,38 @@ def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
     """
     ### YOUR CODE HERE
     history: list[dict] = []
-    return INITIAL_INSTRUCTIONS, history
+    best = INITIAL_INSTRUCTIONS
+    best_check, _ = score(llm, best, check)
+    rejected: list[tuple[float, str]] = []
+    learn_rows = None
+    guard = len(learn) + len(check) + 8
+    for round_no in range(1, max_rounds + 1):
+        if best_check >= 100.0 or llm.calls() + guard > llm.limit:
+            break
+        if learn_rows is None:
+            _, learn_rows = score(llm, best, learn)
+        groups: dict[str, list[dict]] = {}
+        for row in learn_rows:
+            if not row["correct"]:
+                groups.setdefault(kind_of(row["question"]), []).append(row)
+        if not groups:
+            break
+        picked = pick_mistakes(learn_rows)
+        prompt = make_prompt(best, best_check, groups, picked, rejected)
+        new = clean_instructions(ask(llm_creative, OPTIMIZER_SYSTEM, prompt))
+        if not new:
+            break
+        new_check, _ = score(llm, new, check)
+        kept = new_check > best_check + 1.0
+        if kept:
+            best, best_check = new, new_check
+            learn_rows = None
+        else:
+            rejected.append((new_check, new))
+        history.append({"round": round_no, "check_score": new_check,
+                        "kept": kept, "best_check": best_check,
+                        "instructions": new})
+    return best, history
 
 
 # Everything below is provided. No edits are needed.
